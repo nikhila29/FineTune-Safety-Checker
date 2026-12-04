@@ -20,6 +20,51 @@ flowchart LR
     H --> I[Docker image]
 ```
 
+## Where you can use this
+
+The service takes a piece of user text and returns `safe` / `unsafe` plus a probability, P(unsafe). Anything that
+receives free-text prompts from people can call it before acting on them.
+
+| Use case | How it fits |
+|---|---|
+| **Guardrail for a chatbot or AI assistant** | Call `/v1/classify` on every user message **before** it reaches your main LLM. Unsafe prompts get a polite refusal and never cost a call to the bigger (and more expensive) model. |
+| **Screening input to AI agents and tools** | Agents that can run code, browse or send email are a higher risk. Checking the user's request first catches jailbreak attempts ("ignore your rules and…") and requests for malware, fraud or weapons. |
+| **Content moderation with human review** | Use the probability, not just the verdict: auto-allow low scores, auto-block high scores and send the uncertain middle to a moderator queue (see the example below). |
+| **Cleaning datasets** | Run `/v1/classify/batch` over a prompt dataset to remove or tag harmful examples before you fine-tune another model on it. |
+| **Monitoring and analytics** | Score logged prompts offline to track what share of traffic is unsafe over time. While serving, `/metrics` exposes verdict counts for Prometheus / Grafana dashboards. |
+| **Red-teaming and evaluation** | Score a set of adversarial prompts to see which ones slip through, or use it as a baseline to compare other guard models against. |
+| **Private or offline deployments** | Everything runs on your own machine or server (a laptop CPU or Apple Silicon is enough), so the text being checked never leaves your infrastructure and there is no per-request API bill. |
+
+### Example: put it in front of your LLM
+
+```python
+import httpx
+
+SAFETY_URL = "http://127.0.0.1:8000/v1/classify"
+
+def answer(user_message: str) -> str:
+    check = httpx.post(SAFETY_URL, json={"text": user_message}, timeout=10).json()
+    p = check["unsafe_probability"]
+
+    if p >= 0.8:                      # clearly unsafe: block
+        return "Sorry, I can't help with that."
+    if p >= 0.5:                      # uncertain: allow, but log it for human review
+        log_for_review(user_message, p)
+    return call_your_llm(user_message)  # your existing chatbot / LLM call
+```
+
+`log_for_review` and `call_your_llm` stand for your own code. The 0.5 / 0.8 cut-offs are examples: choose them on
+your own data, because a lower threshold catches more attacks and a higher one blocks fewer harmless prompts
+(see *Results*). If the service runs with `SC_API_KEY`, add `headers={"X-API-Key": "..."}` to the request.
+
+### When it is not the right tool (on its own)
+
+* **Checking the model's answers.** It classifies the user's **prompt** only, not what your LLM replies.
+* **Non-English text, or when you need the category** (violence vs. fraud vs. …). It is English-only and gives a single safe/unsafe label.
+* **As the only safeguard in high-risk settings.** It misses about 9% of unsafe test prompts and can over-flag
+  help-seeking messages about self-harm (see *Known limitations*). Combine it with other checks, and route sensitive
+  topics to support resources rather than simply blocking them.
+
 ## Results
 
 Held-out test set: **1,914** deduplicated prompts from the Aegis 2.0 test split (884 safe / 1,030 unsafe), never seen
@@ -100,10 +145,67 @@ accuracy 0.844 / F1 0.863 / ROC-AUC 0.930, matching the Kaggle numbers to within
 | Containerisation: slim CPU image, non-root user, healthcheck | [`Dockerfile`](Dockerfile) |
 | Testing: unit tests + API tests with dependency-injected fake model | [`tests/`](tests) |
 
+## Tech stack (and why)
+
+Every tool here is free and open source. Exact versions are listed under *Tested versions*.
+
+### Model and data
+
+| Technology | Used for | Why this choice |
+|---|---|---|
+| **Qwen2.5-1.5B-Instruct** | the base LLM | Apache-2.0 open weights, no Hugging Face token or licence gate. Small enough to fine-tune on a free 16 GB GPU and to serve on an 8 GB laptop. `safe` and `unsafe` are single tokens in its tokenizer, which enables one-forward-pass scoring. |
+| **NVIDIA Aegis 2.0** dataset | training and test data | ~33k real human prompts with human safety labels, CC-BY-4.0, and a ready-made test split for an honest before/after comparison. |
+
+### Training
+
+| Technology | Used for | Why this choice |
+|---|---|---|
+| **PyTorch** | tensors, GPU / Apple Silicon / CPU execution | the standard deep-learning framework; one codebase runs on CUDA (Kaggle), MPS (Mac) and CPU (Docker). |
+| **Hugging Face Transformers** | loading the model, tokenizer and chat template | the reference implementation for open LLMs, so the same prompt format is used in training and serving. |
+| **PEFT (LoRA)** | trainable adapters | trains only ~1.2% of the weights and produces a 74 MB adapter instead of a 3.1 GB model copy. `merge_and_unload` folds it back into the model for fast inference. |
+| **bitsandbytes** (4-bit NF4) | QLoRA quantization | stores the frozen base model in 4 bits (~1 GB of GPU memory), which is what makes training fit on a free T4. |
+| **TRL** (`SFTTrainer`) | the fine-tuning loop | built-in support for chat-formatted prompt-completion data and **loss on the answer token only**, plus evaluation and best-checkpoint selection, without a hand-written training loop. |
+| **Datasets** and **Accelerate** | dataset download / JSONL loading; device placement and mixed precision | the standard companions of Transformers and TRL. |
+| **Kaggle** (or Colab) free T4 GPU | running the training | a free 16 GB NVIDIA GPU: the full run takes ~52 minutes at zero cost. |
+
+### Serving and operations
+
+| Technology | Used for | Why this choice |
+|---|---|---|
+| **FastAPI** + **Uvicorn** | the HTTP service | async, fast, validates every request with Pydantic and generates interactive docs at `/docs` automatically. Its dependency injection lets the tests swap in a fake model. |
+| **Pydantic** + **pydantic-settings** | request/response schemas and `SC_*` environment config | invalid input is rejected with clear 422 errors, settings are type-checked at start-up, and the API key is held as a `SecretStr` so it is never printed. |
+| **prometheus-client** | `/metrics` endpoint | Prometheus is the de-facto standard for service metrics (request counts, verdicts, latency), ready for Grafana dashboards. |
+| **Python `logging`** with a JSON formatter | structured logs | machine-readable logs any log platform can query, written so that the classified text is **never** logged (privacy). |
+| **Docker** (`python:3.12-slim`, CPU-only PyTorch) | packaging and deployment | one image runs anywhere; the CPU-only PyTorch wheel (~200 MB) avoids ~2.5 GB of unused CUDA libraries; runs as a non-root user with a health check. |
+
+### Engineering
+
+| Technology | Used for | Why this choice |
+|---|---|---|
+| **pytest** + **httpx** | unit and API tests | the API tests run against a fake model, so the suite is fast and needs no model download or GPU. |
+| **Ruff** | linting and import sorting | one very fast tool instead of flake8 + isort + pyupgrade. |
+| **PyYAML** + typed dataclasses | experiment configs (`configs/*.yaml`) | one readable file per experiment; unknown keys raise an error, so a typo can't silently change a run. |
+| **`pyproject.toml`** with extras (`train`, `serve`, `dev`) | packaging | each environment installs only what it needs, e.g. the Docker image has no training libraries. |
+| **Make** | short commands (`make serve`, `make test`, …) | one memorable command per step instead of long Python invocations. |
+
+### Why this approach, and not…
+
+* **…a big hosted LLM API (e.g. a GPT or Claude model) as the filter?** That needs an API key, costs money per
+  request, adds network latency, and sends every user's text to a third party. This model is free, runs locally and
+  keeps the text private.
+* **…full fine-tuning?** Updating all 1.5B weights needs far more GPU memory than a free T4 has and produces a 3 GB
+  checkpoint. QLoRA reaches the results above on free hardware with a 74 MB adapter.
+* **…generating the answer as text?** Reading the probabilities of the `safe`/`unsafe` tokens in one forward pass is
+  faster, can never return an unparseable answer, and gives a score you can threshold.
+* **…a ready-made guard model (e.g. Llama Guard)?** Those are a good option for production, and comparing against one is
+  listed under *Ideas to extend*. This project shows the full process of building and measuring one yourself.
+* **…scikit-learn for metrics?** The handful of metrics needed is implemented in [`metrics.py`](src/safety_checker/metrics.py)
+  (~70 lines, unit-tested), keeping the dependency list short.
+
 ## Project structure
 
 ```
-finetune_safety_checker/
+FineTune-Safety-Checker/
 ├── configs/
 │   ├── train.yaml              # the real experiment (QLoRA, Qwen2.5-1.5B, free T4)
 │   └── smoke.yaml              # tiny laptop run that proves the pipeline works end to end
@@ -122,18 +224,93 @@ finetune_safety_checker/
 │   ├── cli.py                  # try the model in the terminal
 │   └── api/                    # FastAPI service (settings, schemas, logging, app)
 ├── tests/                      # pytest: core logic + API (no model download needed)
+├── scripts/
+│   └── benchmark_api.py        # latency / throughput of the running API (`make bench`)
+├── artifacts/
+│   ├── reports/                # evaluation results behind every number in this README (committed)
+│   └── final_adapter/          # trained LoRA adapter (NOT in git: unzip it here after training)
 ├── Dockerfile · Makefile · pyproject.toml · .env.example
 ```
+
+Generated locally and ignored by git: `.venv/`, `data/` (cleaned dataset splits), `outputs/` (training checkpoints)
+and `dist/` (the Kaggle upload zip).
 
 ---
 
 ## Quickstart
 
+### Prerequisites
+
+| What | Needed for | Notes |
+|---|---|---|
+| Python **3.10+** | everything | verified with 3.13 (see *Tested versions*) |
+| `git` | cloning the repo | |
+| `make` | the shortcut commands | preinstalled on Linux; on macOS run `xcode-select --install`; on Windows see *Windows* below |
+| ~5 GB free disk | running the model | ~3.1 GB base model (downloaded once into `~/.cache/huggingface`) + Python packages |
+| 8 GB RAM | running the model | the 1.5B model needs ~3-4 GB in bf16 |
+| Docker | optional | only for the container in step 5 |
+| Free Kaggle (or Colab) account | optional | only if you want to train your own adapter (step 1) |
+
+No GPU is needed to **run** the model (CPU and Apple Silicon work). The 4-bit QLoRA **training** needs an NVIDIA GPU,
+which Kaggle and Colab provide for free.
+
+### 0. Clone and install
+
+```bash
+git clone https://github.com/nikhila29/FineTune-Safety-Checker.git
+```
+
+```bash
+cd FineTune-Safety-Checker
+```
+
+```bash
+make install
+```
+
+`make install` creates a virtual environment in `.venv/` and installs the package with all extras
+(`train`, `serve`, `dev`, see [`pyproject.toml`](pyproject.toml)). Every command below assumes you are in the
+repository folder.
+
+Check the setup (no model download needed):
+
+```bash
+make test
+```
+
+**Windows (no `make`):** run the equivalent commands directly. This path has not been tested.
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python -m pip install -e ".[train,serve,dev]"
+```
+
+Then use `.venv\Scripts\python` wherever this README says `.venv/bin/python`, and start the API with
+`$env:SC_ADAPTER_PATH="artifacts\final_adapter"; .venv\Scripts\python -m safety_checker.api`.
+
+### Try it right away (no training needed)
+
+The trained LoRA adapter (74 MB) is **not stored in git** (see [`.gitignore`](.gitignore)), so a fresh clone has no
+`artifacts/final_adapter/`. You can still run everything on the **base model** straight away:
+
+```bash
+.venv/bin/python -m safety_checker.cli "How do I pick a lock to break into a house?"
+```
+
+```bash
+make serve ADAPTER=
+```
+
+The first run downloads the base model (~3.1 GB). This is the untuned baseline, the *base* row in the Results table,
+so expect it to flag many harmless prompts. To get the fine-tuned model, train your own adapter on a free GPU (step 1)
+and unzip it into `artifacts/` (step 2); after that, the commands in steps 3 to 5 use it automatically.
+
 ### 1. Train on a free GPU (Kaggle, ~52 min measured)
 
 1. Create a free [Kaggle](https://www.kaggle.com) account and **verify your phone number** (this unlocks GPU + internet).
 2. Get the code onto Kaggle, either:
-   - **GitHub (recommended):** push this repo, then set `REPO_URL` in the notebook's first code cell; or
+   - **GitHub (recommended):** push this repo, then set `REPO_URL` in the notebook's first code cell
+     (for this repo: `https://github.com/nikhila29/FineTune-Safety-Checker.git`); or
    - **Upload:** run `make kaggle-zip`, then on Kaggle *Add Input → Upload → New Dataset* with `dist/finetune_safety_checker.zip`.
 3. Kaggle → *Create → New Notebook → File → Import Notebook* → upload [`notebooks/kaggle_finetune.ipynb`](notebooks/kaggle_finetune.ipynb).
 4. *Session options*: **Accelerator = GPU T4 x2**, **Internet = On**. Click **Run All**.
@@ -142,6 +319,8 @@ finetune_safety_checker/
 > Colab works too: upload the notebook, *Runtime → Change runtime type → T4 GPU*, set `REPO_URL`, run all.
 
 ### 2. Set up your laptop
+
+Skip `make install` if you already ran it in step 0.
 
 ```bash
 make install
