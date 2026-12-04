@@ -1,0 +1,24 @@
+{
+  "dataset": "nvidia/Aegis-AI-Content-Safety-Dataset-2.0",
+  "stats": {
+    "test/dropped_conflicting_label": 2,
+    "test/dropped_duplicate": 12,
+    "test/dropped_redacted_or_empty": 36,
+    "test/final_safe": 884,
+    "test/final_unsafe": 1030,
+    "test/raw": 1964,
+    "train/dropped_conflicting_label": 388,
+    "train/dropped_duplicate": 5857,
+    "train/dropped_overlaps_eval": 313,
+    "train/dropped_redacted_or_empty": 912,
+    "train/final_safe": 2000,
+    "train/final_unsafe": 2000,
+    "train/raw": 30007,
+    "validation/dropped_duplicate": 201,
+    "validation/dropped_overlaps_test": 11,
+    "validation/dropped_redacted_or_empty": 44,
+    "validation/final_safe": 150,
+    "validation/final_unsafe": 150,
+    "validation/raw": 1445
+  }
+}

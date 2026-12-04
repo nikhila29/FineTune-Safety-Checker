@@ -1,0 +1,29 @@
+# ---------------------------------------------------------------------------
+# Smoke test: proves the whole pipeline runs end-to-end on a laptop (CPU / Apple MPS)
+# in a few minutes. It does NOT produce a useful model - only 6 optimizer steps on a
+# tiny model. Use configs/train.yaml on a GPU for the real run.
+#
+#   python -m safety_checker.data  --config configs/smoke.yaml
+#   python -m safety_checker.train --config configs/smoke.yaml
+# ---------------------------------------------------------------------------
+data:
+  output_dir: data/smoke
+  max_train_per_class: 32
+  max_validation_per_class: 8
+  max_test_per_class: 16
+
+model:
+  base_model: Qwen/Qwen2.5-0.5B-Instruct   # smallest Qwen: fits an 8 GB laptop
+  quantization: none                       # bitsandbytes 4-bit needs CUDA
+
+training:
+  output_dir: outputs/smoke
+  max_steps: 6
+  per_device_train_batch_size: 2
+  per_device_eval_batch_size: 4
+  gradient_accumulation_steps: 2
+  max_length: 512
+  logging_steps: 1
+  eval_steps: 3
+  save_steps: 3
+  precision: fp32

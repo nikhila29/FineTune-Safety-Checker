@@ -1,0 +1,78 @@
+# ---------------------------------------------------------------------------
+# Packaging for the Prompt Safety Checker.
+#
+# Install profiles ("extras") so each environment only pulls what it needs:
+#   pip install -e ".[train]"         -> Kaggle / Colab GPU notebook (training + eval)
+#   pip install -e ".[serve]"         -> FastAPI inference service (laptop / Docker)
+#   pip install -e ".[train,serve,dev]" -> everything, for local development + tests
+#
+# Lower bounds only (no hard pins): Kaggle ships its own torch/CUDA build and a hard
+# pin would force a multi-GB reinstall. The exact versions this repo was verified
+# with are listed in README.md ("Tested versions").
+# ---------------------------------------------------------------------------
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "safety-checker"
+version = "0.1.0"
+description = "QLoRA fine-tuned open-source LLM that classifies prompts as safe/unsafe, served via FastAPI."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+# Core = what both training and serving need to load the model and run inference.
+dependencies = [
+    "torch>=2.3",
+    "transformers>=5.0",
+    # >=0.22: older peft hard-fails when an outdated torchao is preinstalled (as on Kaggle); 0.22 only warns.
+    "peft>=0.22",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+train = [
+    "trl>=1.0",
+    "datasets>=3.0",
+    "accelerate>=1.0",
+    # bitsandbytes = 4-bit quantization for QLoRA. CUDA-only, so it is skipped on macOS.
+    "bitsandbytes>=0.45; platform_system == 'Linux'",
+]
+serve = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "prometheus-client>=0.20",
+]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+    "ruff>=0.5",
+]
+
+[project.scripts]
+# Console entry points, available after `pip install -e .`
+safety-prepare-data = "safety_checker.data:main"
+safety-train = "safety_checker.train:main"
+safety-evaluate = "safety_checker.evaluate:main"
+safety-report = "safety_checker.report:main"
+safety-predict = "safety_checker.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+# The Kaggle notebook is a run script (shell-style cells, imports next to use); lint the package, not the notebook.
+extend-exclude = ["notebooks"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+# B008: `Depends(...)` in argument defaults is the standard FastAPI idiom.
+ignore = ["B008"]

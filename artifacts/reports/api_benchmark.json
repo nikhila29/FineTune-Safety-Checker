@@ -1,0 +1,22 @@
+{
+  "model": {
+    "base_model": "Qwen/Qwen2.5-1.5B-Instruct",
+    "adapter": "artifacts/final_adapter",
+    "device": "mps",
+    "dtype": "bfloat16"
+  },
+  "single_request": {
+    "n": 40,
+    "p50_ms": 181.9,
+    "p95_ms": 190.8,
+    "max_ms": 193.2,
+    "server_inference_p50_ms": 180.8,
+    "requests_per_second_sequential": 5.41
+  },
+  "batch": {
+    "size": 32,
+    "total_ms": 4934.8,
+    "ms_per_prompt": 154.2,
+    "prompts_per_second": 6.5
+  }
+}
